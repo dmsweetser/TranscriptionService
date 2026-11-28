@@ -9,6 +9,13 @@ cd "$SCRIPT_DIR"
 
 echo "=== TranscriptionService Installation ==="
 
+# 0. Check Python version: 3.11-3.13 supported (Pillow does not support 3.14+ yet)
+if ! python3 -c "import sys; sys.exit(0 if (3,11) <= sys.version_info[:2] <= (3,13) else 1)"; then
+    echo "Python 3.11 to 3.13 is required. Check your version with: python3 --version"
+    echo "Python 3.14+ is not supported yet due to the Pillow dependency."
+    exit 1
+fi
+
 # 1. Create virtual environment
 echo "[1/4] Creating virtual environment..."
 python3 -m venv venv

@@ -5,7 +5,9 @@ Real-time transcription and translation service with admin controls. Captures co
 ## Quick Start
 
 ### Prerequisites
-- Python 3.11+
+- Python 3.11–3.13 (64-bit). **Python 3.14+ is not yet supported** — the Pillow dependency does not support it yet.
+- **Windows only:** Microsoft Visual Studio 2022 (or the standalone Build Tools for Visual Studio) with the **"Desktop development with C++"** workload installed. Some dependencies (bcrypt, numpy, sounddevice) build native extensions when no prebuilt wheel matches your Python version, and they fail to install without the C++ build tools.
+- Linux/macOS: a C compiler available (gcc or clang) for the same native dependencies. On Linux, sounddevice also needs the system PortAudio library — e.g. `sudo apt install libportaudio2` on Debian/Ubuntu (the Windows wheel bundles it, which is why Windows doesn't need this step).
 - An audio input device (microphone, loopback capture, etc.)
 - Assembly AI API key ([get one here](https://assemblyai.com))
 
@@ -85,7 +87,7 @@ Audio Input → AudioStreamer → TranscriptionService → TranslationService
                               Web Browsers (users)
 ```
 
-The service runs as a single-process Flask application behind Gunicorn (1 worker). Multi-worker mode is not supported because the audio streamer maintains global state.
+The service runs as a single-process Flask application behind Gunicorn on Linux/macOS (1 worker) or Waitress on Windows. Multi-worker mode is not supported because the audio streamer maintains global state. Gunicorn cannot run on Windows (it depends on the Unix-only `fcntl` module), which is why Windows uses Waitress instead.
 
 ## Configuration Reference
 
@@ -131,14 +133,34 @@ Text is automatically saved to files when the service stops. Users cannot access
 
 ## Development
 
-Run with mock transcription (no API key needed):
+Install the dependencies first — running `app.py` without this step fails with missing Flask-related packages (`flask`, `flask_cors`, `dotenv`, …), because they live in the project's virtual environment:
 
 ```bash
+# Linux/macOS
+./install.sh
+
+# Windows
+install.bat
+```
+
+Then activate the virtual environment and run with mock transcription (no API key needed):
+
+```bash
+# Linux/macOS
+source venv/bin/activate
+
+# Windows
+venv\Scripts\activate.bat
+
 python app.py --mock --port 5123
 ```
 
+Press Ctrl-C to stop it — the app handles the signal and shuts down cleanly.
+
 ## Troubleshooting
 
+- **`No module named 'fcntl'` on Windows**: you are running Gunicorn on Windows. Gunicorn is Unix-only — use `run.bat` instead, which runs the app under Waitress.
+- **`ModuleNotFoundError: No module named 'flask'` (or `flask_cors`, `dotenv`)**: dependencies are not installed in the active environment. Run `install.bat` / `./install.sh`, or activate the venv and run `pip install -r requirements.txt`, before starting the app.
 - **Audio device not found**: Run `python -c "import sounddevice as sd; print(sd.query_devices())"` to see available devices. Update `DEFAULT_AUDIO_DEVICE` in `.env`.
 - **Permission denied on logs**: Ensure the service account has write access to the project directory.
 - **CORS errors**: Update `ALLOWED_ORIGINS` in `.env` to include your domain.

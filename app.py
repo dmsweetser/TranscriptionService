@@ -520,7 +520,8 @@ def translation_stream(lang):
 
 
 # ---------------------------------------------------------------------------
-# Signal handlers (for direct python app.py execution, NOT gunicorn)
+# Signal handlers (for direct python app.py execution and Waitress on
+# Windows, NOT gunicorn — gunicorn manages its own worker signals)
 # ---------------------------------------------------------------------------
 import signal
 import atexit
@@ -537,6 +538,13 @@ atexit.register(_shutdown)
 def _handle_signal(signum, frame):
     logger.info("Signal %d received. Stopping service...", signum)
     stop_service()
+    # Actually exit. The old handler only stopped the pipeline and returned,
+    # which swallowed Ctrl-C (SIGINT): the web server kept running and the
+    # process never terminated on its own. Raise SystemExit to unwind the
+    # server loop, with a hard-exit timer as a backstop in case the server
+    # framework catches it.
+    threading.Timer(2.0, os._exit, args=(0,)).start()
+    raise SystemExit(0)
 
 
 # Only register for direct execution (gunicorn handles its own signals)

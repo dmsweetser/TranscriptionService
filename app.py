@@ -12,9 +12,9 @@ import bcrypt
 import argparse
 import threading
 
-from audio_streamer import AudioStreamer
-from transcription_service import TranscriptionService
-from translation_service import TranslationService
+from audio_streamer import AudioStreamer, list_input_devices
+from transcription_service import TranscriptionService, sanitize_api_key
+from translation_service import TranslationService, LANG_CODE_MAP
 
 # Load environment variables from the app's directory (not CWD)
 _app_dir = os.path.dirname(os.path.abspath(__file__))
@@ -106,24 +106,48 @@ TRANSLATION_LANGUAGES = [
     "Italian", "Japanese", "Korean",
 ]
 
+# Per-language translation routing (admin-configurable, persisted as
+# JSON in TRANSLATION_ROUTES): "google" (default), "assemblyai"
+# (AssemblyAI speech-understanding translation on audio segments), or
+# "off" (nothing is sent anywhere for that language; for English, "off"
+# means the audience sees the original transcript text).
+TRANSLATION_PROVIDERS = ("google", "assemblyai", "off")
+
+
+def get_translation_routes():
+    routes = {
+        lang: ("off" if lang == "English" else "google")
+        for lang in TRANSLATION_LANGUAGES
+    }
+    raw = os.getenv("TRANSLATION_ROUTES", "")
+    if raw:
+        try:
+            saved = json.loads(raw)
+            for lang, provider in saved.items():
+                if lang in routes and provider in TRANSLATION_PROVIDERS:
+                    routes[lang] = provider
+        except Exception as e:
+            logger.warning("Ignoring invalid TRANSLATION_ROUTES: %s", e)
+    return routes
+
+
+def get_aai_targets():
+    """[(lang_name, lang_code)] for languages routed to AssemblyAI."""
+    routes = get_translation_routes()
+    return [
+        (lang, LANG_CODE_MAP[lang])
+        for lang in TRANSLATION_LANGUAGES
+        if routes.get(lang) == "assemblyai"
+    ]
+
 
 # ---------------------------------------------------------------------------
 # Audio devices
 # ---------------------------------------------------------------------------
 def get_audio_devices():
-    """Return list of dicts {index, name, is_input}."""
-    import sounddevice as sd
-    devices = sd.query_devices()
-    if isinstance(devices, dict):
-        # sounddevice sometimes returns a single dict for default device
-        return [{"index": 0, "name": devices.get("name", "Default")}]
-    result = []
-    for i, dev in enumerate(devices):
-        if isinstance(dev, dict):
-            result.append({"index": i, "name": dev.get("name", f"Device {i}")})
-        else:
-            result.append({"index": i, "name": str(dev)})
-    return result
+    """Input devices only — output devices can never record, and the old
+    list offered them in the admin dropdown anyway."""
+    return list_input_devices()
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +161,10 @@ def start_service():
         if service_running:
             logger.info("Service is already running")
             return "Service is already running"
+
+        # Re-read config so an API key / bias words saved in the admin
+        # panel take effect on this start — no app restart needed.
+        transcription_service.configure()
 
         device_name = os.getenv("DEFAULT_AUDIO_DEVICE", "Default Audio Device")
         try:
@@ -181,7 +209,9 @@ def start_service():
                     logger.error("Audio streamer not initialized")
                     return
                 for text in transcription_service.stream_transcription(
-                    audio_streamer
+                    audio_streamer,
+                    get_aai_targets=get_aai_targets,
+                    on_aai_translation=_broadcast_translation,
                 ):
                     if not service_running:
                         break
@@ -190,10 +220,19 @@ def start_service():
                     # Broadcast transcription immediately (non-blocking)
                     _broadcast_transcription(text)
 
-                    # Fire off translations in background threads —
-                    # do NOT wait for them; the transcription loop must
-                    # keep flowing to avoid audio buffer buildup.
+                    # Route each language per the admin's settings.
+                    # "assemblyai" languages are handled inside the
+                    # transcription service (segment pipeline); "off"
+                    # sends nothing (English "off" = show the original).
+                    routes = get_translation_routes()
                     for lang in TRANSLATION_LANGUAGES:
+                        provider = routes.get(lang, "google")
+                        if provider == "off":
+                            if lang == "English":
+                                _broadcast_translation(lang, text)
+                            continue
+                        if provider == "assemblyai":
+                            continue
                         translation_service.translate_async(
                             text, lang,
                             lambda t, l=lang: _broadcast_translation(l, t)
@@ -218,6 +257,10 @@ def stop_service():
             return "Service is not running"
 
         service_running = False
+        try:
+            transcription_service.stop()
+        except Exception as e:
+            logger.error("Error stopping transcription service: %s", e)
         if audio_streamer:
             try:
                 audio_streamer.stop()
@@ -271,9 +314,19 @@ def persist_config(config):
                     k, v = line.split("=", 1)
                     existing[k.strip()] = v.strip()
 
+    # The API key gets human-proofed: pasted quotes/whitespace are
+    # stripped, and a masked/empty submission ("***" or blank) means
+    # "keep the key already on file" — never overwrite a working key
+    # with a placeholder.
+    submitted_key = sanitize_api_key(config.get("ASSEMBLYAI_API_KEY", ""))
+    if submitted_key and submitted_key != "***":
+        api_key_value = submitted_key
+    else:
+        api_key_value = existing.get("ASSEMBLYAI_API_KEY", "")
+
     # Keys that the config form explicitly manages
     managed_keys = {
-        "ASSEMBLYAI_API_KEY": config.get("ASSEMBLYAI_API_KEY", ""),
+        "ASSEMBLYAI_API_KEY": api_key_value,
         "DEFAULT_AUDIO_DEVICE": config.get("audio_device", "Default Audio Device"),
         "TRANSCRIPTION_PORT": str(config.get("transcription_port", 5123)),
         "TRANSLATION_PORT": str(config.get("translation_port", 5001)),
@@ -282,6 +335,17 @@ def persist_config(config):
         ),
         "SAVE_LOCATION": config.get("save_location", "./transcriptions"),
     }
+    # Translation routing (per-language provider choices), when the
+    # form submits it; otherwise the preserve-loop below keeps the
+    # existing value untouched.
+    if isinstance(config.get("translation_routes"), dict):
+        cleaned_routes = {
+            lang: provider
+            for lang, provider in config["translation_routes"].items()
+            if lang in TRANSLATION_LANGUAGES
+            and provider in TRANSLATION_PROVIDERS
+        }
+        managed_keys["TRANSLATION_ROUTES"] = json.dumps(cleaned_routes)
     # Preserve password hash / secret key if not being changed
     if config.get("admin_password_hash"):
         managed_keys["ADMIN_PASSWORD_HASH"] = config["admin_password_hash"]
@@ -388,6 +452,7 @@ def admin_config():
             ],
             "save_location": os.getenv("SAVE_LOCATION", "./transcriptions"),
             "ASSEMBLYAI_API_KEY": os.getenv("ASSEMBLYAI_API_KEY", ""),
+            "translation_routes": get_translation_routes(),
             "service_running": service_running,
         }
     )
@@ -400,6 +465,8 @@ def update_config():
     config = request.json
     try:
         persist_config(config)
+        # Apply immediately — a corrected key must not need a restart.
+        transcription_service.configure()
         logger.info("Configuration updated and persisted")
         return jsonify({"status": "Configuration updated successfully"})
     except Exception as e:

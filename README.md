@@ -98,7 +98,8 @@ The service runs as a single-process Flask application behind Gunicorn on Linux/
 | `ADMIN_PASSWORD_HASH` | *(empty)* | bcrypt hash of admin password |
 | `TRANSCRIPTION_PORT` | `5123` | Port for transcription/translation streams |
 | `TRANSLATION_PORT` | `5001` | Reserved for future use |
-| `DEFAULT_AUDIO_DEVICE` | `Default Audio Device` | Audio input device name |
+| `DEFAULT_AUDIO_DEVICE` | `Default Audio Device` | Audio input device: an index (e.g. `3`, as saved by the admin panel) or a device name |
+| `TRANSLATION_ROUTES` | *(see description)* | JSON map of language -> translation provider: `"google"`, `"assemblyai"`, or `"off"`. Defaults: English `off` (shows the original transcript), all others `google`. Edited from the admin panel's Translation Routing card. |
 | `BIAS_WORDS` | *(empty)* | Comma-separated words to boost transcription accuracy |
 | `SAVE_LOCATION` | `./transcriptions` | Directory for saved transcription files |
 | `SECRET_KEY` | *(generated)* | Flask session secret key |
@@ -110,8 +111,9 @@ The service runs as a single-process Flask application behind Gunicorn on Linux/
 The admin panel (`/admin`) provides:
 
 1. **Service Control** — Start/stop the transcription pipeline
-2. **Audio Device Selection** — Choose from a list of detected audio input devices
-3. **API Key Management** — Update your Assembly AI key without restarting
+2. **Audio Device Selection** — Choose from a list of detected audio input devices (saved by index; takes effect on the next service start)
+3. **API Key Management** — Update your Assembly AI key without restarting (surrounding quotes/spaces are cleaned automatically; saving a blank field keeps the key on file)
+4. **Translation Routing** — Per language, choose Google Translate, AssemblyAI translation, or Off
 4. **Port Configuration** — Change the transcription port
 5. **Word Biasing** — Add domain-specific vocabulary to improve accuracy
 6. **Save Location** — Set where transcription text files are stored
@@ -161,11 +163,11 @@ Press Ctrl-C to stop it — the app handles the signal and shuts down cleanly.
 
 - **`No module named 'fcntl'` on Windows**: you are running Gunicorn on Windows. Gunicorn is Unix-only — use `run.bat` instead, which runs the app under Waitress.
 - **`ModuleNotFoundError: No module named 'flask'` (or `flask_cors`, `dotenv`)**: dependencies are not installed in the active environment. Run `install.bat` / `./install.sh`, or activate the venv and run `pip install -r requirements.txt`, before starting the app.
-- **Audio device not found**: Run `python -c "import sounddevice as sd; print(sd.query_devices())"` to see available devices. Update `DEFAULT_AUDIO_DEVICE` in `.env`.
+- **Audio device not found**: the app logs the input devices it can see when a saved device doesn't match. `DEFAULT_AUDIO_DEVICE` accepts a device index (preferred — the admin panel saves this) or a name; only input devices are used.
 - **Permission denied on logs**: Ensure the service account has write access to the project directory.
 - **CORS errors**: Update `ALLOWED_ORIGINS` in `.env` to include your domain.
-- **Translation fails**: Google Translate has rate limits. The service handles failures gracefully by returning the original text.
-- **High CPU usage**: Reduce `BIAS_WORDS` or increase the gap between transcription requests.
+- **Translation rate limits**: Live transcription uses a single AssemblyAI streaming connection, and Google Translate calls are coalesced (only the newest line per language is sent) and paced, with automatic backoff if Google refuses a request — a missed line is skipped, never queued up stale.
+- **High CPU usage**: Reduce `BIAS_WORDS`.
 
 ## Maintenance
 

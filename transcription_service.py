@@ -1,44 +1,269 @@
-import assemblyai as aai
-import numpy as np
+"""Transcription via AssemblyAI.
+
+How it works now (rewritten Dec 2026 after field feedback):
+
+* Live transcription uses AssemblyAI's **streaming** API — ONE persistent
+  WebSocket connection for the whole session. Audio frames are pushed as
+  they arrive and finalized "turns" come back. The old design uploaded a
+  brand-new pre-recorded transcription job every ~0.5 seconds, which
+  hammered the API (rate-limit warnings), cost a fortune in requests,
+  and produced context-free fragments. That design is gone.
+
+* AssemblyAI *translation* only exists on the pre-recorded API (speech
+  understanding), so languages the admin routes to AssemblyAI are served
+  by a side pipeline: the same audio is cut into utterance-sized
+  segments (voice-activity detection), and each segment gets ONE
+  pre-recorded call whose translation request covers every
+  AssemblyAI-routed language at once. Results come back per language.
+
+* If the streaming client is unavailable (SDK too old) the segment
+  pipeline takes over transcription as well — a call every few seconds
+  of speech instead of two calls per second.
+
+* With no API key the service runs in mock mode (canned phrases), so the
+  UI can be exercised without an account.
+"""
+
 import os
-import logging
 import time
 import wave
+import queue
+import logging
 import tempfile
+import threading
+from collections import deque
+
+import numpy as np
 
 logger = logging.getLogger("app.transcription")
 
 
+def sanitize_api_key(raw):
+    """Normalize an API key typed/pasted by a human.
+
+    Strips surrounding whitespace and one pair of surrounding quotes —
+    the two things that made keys "not take" when entered in the admin
+    panel or in .env by hand.
+    """
+    if not raw:
+        return ""
+    key = str(raw).strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in ("'", '"'):
+        key = key[1:-1].strip()
+    return key
+
+
+class _Segmenter:
+    """Cuts a stream of int16 chunks into utterance-sized segments.
+
+    A segment opens when the audio level crosses the speech threshold
+    and closes after a stretch of silence (provided it is long enough
+    to be worth an API call) or at the max length. A short pre-roll is
+    kept so word onsets are not clipped.
+    """
+
+    def __init__(
+        self,
+        sample_rate,
+        threshold=300.0,
+        silence_s=1.2,
+        min_segment_s=2.0,
+        max_segment_s=20.0,
+        preroll_s=0.3,
+    ):
+        self.sample_rate = sample_rate
+        self.threshold = threshold
+        self.silence_samples = int(silence_s * sample_rate)
+        self.min_samples = int(min_segment_s * sample_rate)
+        self.max_samples = int(max_segment_s * sample_rate)
+        self.preroll_samples = int(preroll_s * sample_rate)
+        self._preroll = deque()
+        self._preroll_len = 0
+        self._current = []
+        self._current_len = 0
+        self._silence_len = 0
+        self._in_speech = False
+
+    @staticmethod
+    def _rms(chunk):
+        if chunk.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+
+    def feed(self, chunk):
+        """Feed one chunk; returns a list of completed segments (0 or 1)."""
+        if chunk is None or chunk.size == 0:
+            return []
+        loud = self._rms(chunk) >= self.threshold
+        if not self._in_speech:
+            self._preroll.append(chunk)
+            self._preroll_len += chunk.shape[0]
+            while self._preroll_len > self.preroll_samples and len(self._preroll) > 1:
+                self._preroll_len -= self._preroll.popleft().shape[0]
+            if loud:
+                self._in_speech = True
+                self._current = list(self._preroll)
+                self._current_len = self._preroll_len
+                self._preroll.clear()
+                self._preroll_len = 0
+                self._silence_len = 0
+            return []
+
+        self._current.append(chunk)
+        self._current_len += chunk.shape[0]
+        if loud:
+            self._silence_len = 0
+        else:
+            self._silence_len += chunk.shape[0]
+
+        if self._current_len >= self.max_samples:
+            return [self._emit()]
+        if (
+            self._silence_len >= self.silence_samples
+            and self._current_len >= self.min_samples
+        ):
+            return [self._emit()]
+        return []
+
+    def flush(self):
+        """Emit whatever is buffered (e.g. at stop), if it is non-trivial."""
+        if self._in_speech and self._current_len >= self.sample_rate // 2:
+            return [self._emit()]
+        self._current = []
+        self._current_len = 0
+        self._in_speech = False
+        return []
+
+    def _emit(self):
+        segment = np.concatenate(self._current)
+        self._current = []
+        self._current_len = 0
+        self._silence_len = 0
+        self._in_speech = False
+        return segment
+
+
 class TranscriptionService:
     def __init__(self):
-        self.api_key = os.getenv("ASSEMBLYAI_API_KEY")
+        self._stop_event = threading.Event()
+        self._client = None
+        self._transcriber = None
+        self.api_key = ""
+        self.bias_words = []
+        self.configure()
+
+    # ------------------------------------------------------------------
+    # Configuration
+    # ------------------------------------------------------------------
+    def configure(self):
+        """(Re)read settings from the environment.
+
+        Called at startup and again whenever the admin saves config, so a
+        corrected API key or new bias words take effect without an app
+        restart — previously the service was built once at import time
+        and ignored every later change.
+        """
+        import assemblyai as aai
+
+        self.api_key = sanitize_api_key(os.getenv("ASSEMBLYAI_API_KEY", ""))
         self.bias_words = [
             w.strip()
             for w in os.getenv("BIAS_WORDS", "").split(",")
             if w.strip()
         ]
-        logger.info("TranscriptionService init: api_key set=%s, key_len=%s",
-                     bool(self.api_key), len(self.api_key) if self.api_key else 0)
-        if not self.api_key or self.api_key == "***":
-            logger.warning(
-                "Assembly AI API key not set. Transcription will be mocked."
+        self._transcriber = None  # rebuilt lazily with the current key
+        if self.has_key:
+            aai.settings.api_key = self.api_key
+            logger.info(
+                "TranscriptionService configured: api_key set (len=%d), "
+                "bias_words=%d",
+                len(self.api_key), len(self.bias_words),
             )
-            self.transcriber = None
         else:
-            try:
-                import assemblyai as aai
-                aai.settings.api_key = self.api_key
-                self.transcriber = aai.Transcriber()
-                if self.transcriber is None:
-                    raise ValueError("Transcriber returned None")
-                logger.info("AssemblyAI transcriber created successfully")
-            except Exception as e:
-                logger.warning(
-                    "Failed to create AssemblyAI transcriber (%s). "
-                    "Transcription will be mocked.", e
-                )
-                self.transcriber = None
+            logger.warning(
+                "AssemblyAI API key not set. Transcription will be mocked."
+            )
 
+    @property
+    def has_key(self):
+        return bool(self.api_key) and self.api_key != "***"
+
+    def _get_transcriber(self):
+        import assemblyai as aai
+
+        if self._transcriber is None:
+            aai.settings.api_key = self.api_key
+            self._transcriber = aai.Transcriber()
+        return self._transcriber
+
+    # ------------------------------------------------------------------
+    # Pre-recorded API: one segment per call (translation lives here)
+    # ------------------------------------------------------------------
+    def transcribe_segment(self, samples, sample_rate, target_codes=None):
+        """Transcribe one audio segment.
+
+        samples: int16 numpy array, mono. target_codes: optional list of
+        language codes to translate into via AssemblyAI speech
+        understanding. Returns (text, {lang_code: translated_text}).
+        Raises on API error — callers log it; error text is never passed
+        off as a transcript (the old code did exactly that).
+        """
+        import assemblyai as aai
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav", delete=False
+            ) as tmp:
+                tmp_path = tmp.name
+            with wave.open(tmp_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                if samples.dtype != np.int16:
+                    samples = (samples * 32767).astype(np.int16)
+                wf.writeframes(samples.tobytes())
+
+            config = aai.TranscriptionConfig()
+            if self.bias_words:
+                config.set_word_boost(self.bias_words)
+            if target_codes:
+                config.speech_understanding = aai.SpeechUnderstandingRequest(
+                    request=aai.SpeechUnderstandingFeatureRequests(
+                        translation=aai.TranslationRequest(
+                            target_languages=list(target_codes)
+                        )
+                    )
+                )
+            transcript = self._get_transcriber().transcribe(
+                tmp_path, config=config
+            )
+            if transcript.status == aai.TranscriptStatus.error:
+                raise RuntimeError(
+                    f"AssemblyAI transcription failed: {transcript.error}"
+                )
+            return transcript.text or "", transcript.translated_texts or {}
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def transcribe_chunk(self, audio_data, sample_rate=16000):
+        """Backwards-compatible single-shot helper. Returns text or ""."""
+        try:
+            text, _ = self.transcribe_segment(
+                audio_data, sample_rate
+            )
+            return text
+        except Exception as e:
+            logger.error("Transcription error: %s", e)
+            return ""
+
+    # ------------------------------------------------------------------
+    # Mock mode (no API key)
+    # ------------------------------------------------------------------
     def _mock_transcription(self):
         phrases = [
             "Hello world",
@@ -46,67 +271,267 @@ class TranscriptionService:
             "Production ready",
             "Mock data stream",
         ]
-        return phrases[hash(time.time()) % len(phrases)]
+        return phrases[int(time.time()) % len(phrases)]
 
-    def transcribe_chunk(self, audio_data):
-        """Transcribe a single numpy audio chunk. Returns a string."""
-        if not self.transcriber:
-            return self._mock_transcription()
+    # ------------------------------------------------------------------
+    # Main entry: yields final transcript strings until stopped
+    # ------------------------------------------------------------------
+    def stop(self):
+        self._stop_event.set()
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                client.disconnect(terminate=True)
+            except Exception:
+                pass
 
-        try:
-            with tempfile.NamedTemporaryFile(
-                suffix=".wav", delete=False
-            ) as tmp:
-                tmp_path = tmp.name
-                with wave.open(tmp_path, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(16000)
-                    if audio_data.dtype != np.int16:
-                        audio_data = (
-                            audio_data * 32767
-                        ).astype(np.int16)
-                    wf.writeframes(audio_data.tobytes())
+    def stream_transcription(
+        self, audio_streamer, get_aai_targets=None, on_aai_translation=None
+    ):
+        """Yield finalized transcript text until the streamer stops.
 
-            config = aai.TranscriptionConfig()
-            if self.bias_words:
-                config.set_word_boost(self.bias_words)
-
-            transcript = self.transcriber.transcribe(
-                tmp_path, config=config
-            )
-            os.unlink(tmp_path)
-            return transcript.text if transcript and transcript.text else ""
-        except Exception as e:
-            logger.error("Transcription error: %s", e)
-            return f"[Error: {e}]"
-
-    def stream_transcription(self, audio_streamer):
-        """Continuously collect audio chunks and transcribe them.
-
-        Yields completed transcription text as it becomes available.
-        Deduplicates: only yields text when it actually changes from the
-        previous result, preventing redundant translation calls.
+        get_aai_targets: optional callable returning [(lang_name,
+        lang_code), ...] for languages routed to AssemblyAI translation.
+        on_aai_translation: optional callable(lang_name, text) invoked
+        with AssemblyAI translations as segments complete.
         """
-        buffer = []
-        target_samples = int(audio_streamer.sample_rate * 0.5)  # ~0.5s buffer
+        self._stop_event.clear()
+        if not self.has_key:
+            yield from self._mock_stream(audio_streamer)
+            return
+        try:
+            yield from self._streaming_stream(
+                audio_streamer, get_aai_targets, on_aai_translation
+            )
+        except ImportError as e:
+            logger.warning(
+                "AssemblyAI streaming client unavailable (%s); falling "
+                "back to segment-based transcription. Upgrade the "
+                "assemblyai package (>=0.44) for real-time streaming.",
+                e,
+            )
+            yield from self._segment_stream(
+                audio_streamer, get_aai_targets, on_aai_translation
+            )
+
+    def _mock_stream(self, audio_streamer):
+        last = ""
+        while audio_streamer.is_running and not self._stop_event.is_set():
+            text = self._mock_transcription()
+            if text != last:
+                last = text
+                yield text
+            time.sleep(2.5)
+
+    # ------------------------------------------------------------------
+    # Shared plumbing: audio pump + segment worker
+    # ------------------------------------------------------------------
+    def _run_pipeline(self, audio_streamer, byte_sink, segment_sink):
+        """Pump thread body: fan audio out to the streaming byte sink and
+        to the segmenter. Runs until stop/streamer end; flushes the
+        segmenter at the end."""
+        segmenter = _Segmenter(audio_streamer.sample_rate)
+        while not self._stop_event.is_set() and audio_streamer.is_running:
+            chunk = audio_streamer.get_audio_chunk(timeout=0.25)
+            if chunk is None:
+                continue
+            if byte_sink is not None:
+                try:
+                    byte_sink.put_nowait(chunk.tobytes())
+                except queue.Full:
+                    pass  # streaming consumer is behind; drop, don't stall
+            for segment in segmenter.feed(chunk):
+                try:
+                    segment_sink.put_nowait(segment)
+                except queue.Full:
+                    logger.warning(
+                        "Segment queue full; dropping a segment "
+                        "(AssemblyAI calls are backing up)"
+                    )
+        for segment in segmenter.flush():
+            try:
+                segment_sink.put_nowait(segment)
+            except queue.Full:
+                pass
+
+    def _segment_worker(self, audio_streamer, segment_sink, results,
+                        get_aai_targets, on_aai_translation, emit_text):
+        """Serial segment processor — one AssemblyAI call at a time.
+
+        emit_text=True (fallback mode): the segment's transcript goes to
+        `results`. emit_text=False (streaming mode): streaming already
+        produced the transcript; only translations are dispatched.
+        Segments are skipped entirely when nothing needs them.
+        """
+        while not self._stop_event.is_set():
+            try:
+                segment = segment_sink.get(timeout=0.5)
+            except queue.Empty:
+                if not audio_streamer.is_running:
+                    return
+                continue
+            targets = []
+            if get_aai_targets is not None:
+                try:
+                    targets = get_aai_targets() or []
+                except Exception:
+                    targets = []
+            if not emit_text and not targets:
+                continue  # streaming covers transcription; nothing to do
+            codes = [code for _name, code in targets]
+            try:
+                text, translated = self.transcribe_segment(
+                    segment,
+                    audio_streamer.sample_rate,
+                    target_codes=codes or None,
+                )
+            except Exception as e:
+                logger.error("Segment transcription failed: %s", e)
+                continue
+            if emit_text and text:
+                results.put(text)
+            if on_aai_translation and translated:
+                for name, code in targets:
+                    t = translated.get(code)
+                    if t:
+                        try:
+                            on_aai_translation(name, t)
+                        except Exception as e:
+                            logger.error(
+                                "AssemblyAI translation callback error: %s", e
+                            )
+
+    # ------------------------------------------------------------------
+    # Mode 1: true streaming (one WebSocket)
+    # ------------------------------------------------------------------
+    def _streaming_stream(self, audio_streamer, get_aai_targets,
+                          on_aai_translation):
+        from assemblyai.streaming.v3 import (
+            StreamingClient,
+            StreamingClientOptions,
+            StreamingEvents,
+            StreamingParameters,
+        )
+
+        results = queue.Queue()
+        byte_sink = queue.Queue(maxsize=300)
+        segment_sink = queue.Queue(maxsize=3)
+        failed = threading.Event()
+
+        def on_turn(_client, event):
+            if getattr(event, "end_of_turn", False):
+                text = (event.transcript or "").strip()
+                if text:
+                    results.put(text)
+
+        def on_error(_client, error):
+            logger.error("AssemblyAI streaming error: %s", error)
+            failed.set()
+
+        def on_termination(_client, _event):
+            failed.set()
+
+        client = StreamingClient(
+            StreamingClientOptions(**{"api_key": self.api_key})
+        )
+        self._client = client
+        client.on(StreamingEvents.Turn, on_turn)
+        client.on(StreamingEvents.Error, on_error)
+        client.on(StreamingEvents.Termination, on_termination)
+
+        pump = threading.Thread(
+            target=self._run_pipeline,
+            args=(audio_streamer, byte_sink, segment_sink),
+            daemon=True,
+        )
+        seg_worker = threading.Thread(
+            target=self._segment_worker,
+            args=(audio_streamer, segment_sink, results,
+                  get_aai_targets, on_aai_translation, False),
+            daemon=True,
+        )
+
+        def byte_iter():
+            while not self._stop_event.is_set() and not failed.is_set():
+                try:
+                    yield byte_sink.get(timeout=0.5)
+                except queue.Empty:
+                    if not audio_streamer.is_running:
+                        return
+
+        def run_client():
+            try:
+                client.connect(
+                    StreamingParameters(
+                        sample_rate=audio_streamer.sample_rate,
+                        format_turns=True,
+                        keyterms_prompt=self.bias_words or None,
+                    )
+                )
+                client.stream(byte_iter())
+            except Exception as e:
+                logger.error("AssemblyAI streaming session failed: %s", e)
+                failed.set()
+
+        stream_thread = threading.Thread(target=run_client, daemon=True)
+        pump.start()
+        seg_worker.start()
+        stream_thread.start()
+        logger.info(
+            "AssemblyAI streaming session started (%d Hz)",
+            audio_streamer.sample_rate,
+        )
+
         last_text = ""
-        while True:
-            chunk = audio_streamer.get_audio_chunk(timeout=0.5)
-            if chunk is not None:
-                buffer.append(chunk)
-                total_samples = sum(c.shape[0] for c in buffer)
-                if total_samples >= target_samples:
-                    try:
-                        combined = np.concatenate(buffer)
-                        text = self.transcribe_chunk(combined)
-                        buffer = []
-                        # Deduplicate: only yield if text actually changed
-                        if text and text != last_text:
-                            last_text = text
-                            yield text
-                    except Exception as e:
-                        logger.error("Buffer processing error: %s", e)
-                        buffer = []
-            else:
-                time.sleep(0.05)
+        try:
+            while not self._stop_event.is_set() and not failed.is_set():
+                try:
+                    text = results.get(timeout=0.5)
+                except queue.Empty:
+                    if not audio_streamer.is_running:
+                        break
+                    continue
+                if text and text != last_text:
+                    last_text = text
+                    yield text
+        finally:
+            self._stop_event.set()
+            try:
+                client.disconnect(terminate=True)
+            except Exception:
+                pass
+            if self._client is client:
+                self._client = None
+
+    # ------------------------------------------------------------------
+    # Mode 2: segment fallback (older SDK without the streaming client)
+    # ------------------------------------------------------------------
+    def _segment_stream(self, audio_streamer, get_aai_targets,
+                        on_aai_translation):
+        results = queue.Queue()
+        segment_sink = queue.Queue(maxsize=3)
+        pump = threading.Thread(
+            target=self._run_pipeline,
+            args=(audio_streamer, None, segment_sink),
+            daemon=True,
+        )
+        seg_worker = threading.Thread(
+            target=self._segment_worker,
+            args=(audio_streamer, segment_sink, results,
+                  get_aai_targets, on_aai_translation, True),
+            daemon=True,
+        )
+        pump.start()
+        seg_worker.start()
+
+        last_text = ""
+        while not self._stop_event.is_set():
+            try:
+                text = results.get(timeout=0.5)
+            except queue.Empty:
+                if not audio_streamer.is_running:
+                    break
+                continue
+            if text and text != last_text:
+                last_text = text
+                yield text

@@ -346,6 +346,15 @@ def persist_config(config):
             and provider in TRANSLATION_PROVIDERS
         }
         managed_keys["TRANSLATION_ROUTES"] = json.dumps(cleaned_routes)
+    # Max turn silence (streaming chunk cap), when the form submits
+    # it; clamped to the same range the service itself enforces.
+    if config.get("max_turn_silence_ms") not in (None, ""):
+        try:
+            managed_keys["MAX_TURN_SILENCE_MS"] = str(
+                max(500, min(60000, int(config["max_turn_silence_ms"])))
+            )
+        except (TypeError, ValueError):
+            pass
     # Preserve password hash / secret key if not being changed
     if config.get("admin_password_hash"):
         managed_keys["ADMIN_PASSWORD_HASH"] = config["admin_password_hash"]
@@ -451,6 +460,7 @@ def admin_config():
                 if w.strip()
             ],
             "save_location": os.getenv("SAVE_LOCATION", "./transcriptions"),
+            "max_turn_silence_ms": os.getenv("MAX_TURN_SILENCE_MS", "5000"),
             "ASSEMBLYAI_API_KEY": os.getenv("ASSEMBLYAI_API_KEY", ""),
             "translation_routes": get_translation_routes(),
             "service_running": service_running,

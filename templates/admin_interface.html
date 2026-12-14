@@ -265,6 +265,11 @@
                     <input type="number" id="translationPort" value="5001" min="1" max="65535">
                 </div>
                 <div class="form-group">
+                    <label for="maxTurnSilence">Max Turn Silence (ms)</label>
+                    <input type="number" id="maxTurnSilence" value="5000" min="500" max="60000" step="100">
+                    <p style="font-size: 13px; color: var(--text-dim); margin-top: 6px;">Streaming only: the longest pause AssemblyAI waits before finalizing a chunk of speech, so translation can start. Lower finalizes sooner, in smaller chunks. Takes effect the next time the service starts.</p>
+                </div>
+                <div class="form-group">
                     <label for="biasWords">Bias Words (comma-separated)</label>
                     <textarea id="biasWords" placeholder="transcription,translation,production"></textarea>
                 </div>
@@ -448,6 +453,7 @@
                     if (savedAudioDevice) document.getElementById('audioDevice').value = savedAudioDevice;
                     if (data.transcription_port) document.getElementById('transcriptionPort').value = data.transcription_port;
                     if (data.translation_port) document.getElementById('translationPort').value = data.translation_port;
+                    if (data.max_turn_silence_ms) document.getElementById('maxTurnSilence').value = data.max_turn_silence_ms;
                     if (data.bias_words) document.getElementById('biasWords').value = data.bias_words.join(', ');
                     if (data.save_location) document.getElementById('saveLocation').value = data.save_location;
                     if (data.ASSEMBLYAI_API_KEY) document.getElementById('assemblyAiKey').value = data.ASSEMBLYAI_API_KEY;
@@ -466,6 +472,7 @@
                 transcription_port: document.getElementById('transcriptionPort').value,
                 translation_port: document.getElementById('translationPort').value,
                 bias_words: document.getElementById('biasWords').value.split(',').map(w => w.trim()).filter(Boolean),
+                max_turn_silence_ms: document.getElementById('maxTurnSilence').value,
                 save_location: document.getElementById('saveLocation').value,
                 translation_routes: collectRoutes()
             };

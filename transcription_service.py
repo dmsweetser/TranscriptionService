@@ -144,6 +144,23 @@ class _Segmenter:
 
 
 class TranscriptionService:
+    @staticmethod
+    def _parse_max_turn_silence(raw):
+        """Max pause (ms) before AssemblyAI force-finalizes a turn.
+
+        Caps how long an unbroken stretch of speech can wait before it
+        becomes a finalized chunk that translation can start on (field
+        feedback, Dec 2026: "sometimes it waits too long to translate a
+        long paragraph"). Default 5000 ms, clamped to [500, 60000];
+        an unparseable value falls back to the default rather than
+        breaking the session.
+        """
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return 5000
+        return max(500, min(60000, value))
+
     def __init__(self):
         self._stop_event = threading.Event()
         self._client = None
@@ -171,13 +188,17 @@ class TranscriptionService:
             for w in os.getenv("BIAS_WORDS", "").split(",")
             if w.strip()
         ]
+        self.max_turn_silence_ms = self._parse_max_turn_silence(
+            os.getenv("MAX_TURN_SILENCE_MS", "")
+        )
         self._transcriber = None  # rebuilt lazily with the current key
         if self.has_key:
             aai.settings.api_key = self.api_key
             logger.info(
                 "TranscriptionService configured: api_key set (len=%d), "
-                "bias_words=%d",
+                "bias_words=%d, max_turn_silence_ms=%d",
                 len(self.api_key), len(self.bias_words),
+                self.max_turn_silence_ms,
             )
         else:
             logger.warning(
@@ -466,6 +487,7 @@ class TranscriptionService:
                         sample_rate=audio_streamer.sample_rate,
                         format_turns=True,
                         keyterms_prompt=self.bias_words or None,
+                        max_turn_silence=self.max_turn_silence_ms,
                     )
                 )
                 client.stream(byte_iter())

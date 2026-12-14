@@ -132,7 +132,6 @@
             flex: 1;
             overflow-y: auto;
             padding: 32px;
-            scroll-behavior: smooth;
             max-width: 900px;
             margin: 0 auto;
             width: 100%;
@@ -231,26 +230,26 @@
         let currentLang = 'English';
         let transcriptionSource = null;
         let reconnectTimer = null;
-        let atBottom = true;
         let hasContent = false;
 
         // Track translations we've already displayed to avoid duplicates
         let displayedTranslations = new Set();
 
-        // Detect if user is at bottom
-        function checkBottom() {
-            const threshold = 50;
-            atBottom = (area.scrollTop + area.clientHeight >= area.scrollHeight - threshold);
+        // Are we close enough to the bottom that new lines should pull
+        // the view along? Measured fresh at append time. The old code
+        // kept an atBottom flag updated by scroll events; the CSS
+        // smooth-scroll animation made those events fire mid-animation
+        // against a stale position, flipping the flag off and silently
+        // killing auto-scroll for the rest of the session.
+        function isNearBottom() {
+            return area.scrollHeight - area.scrollTop - area.clientHeight <= 80;
         }
 
-        function scrollToBottom() {
-            if (atBottom) {
-                area.scrollTop = area.scrollHeight;
-            }
-        }
-
-        // Auto-scroll on new content
+        // Auto-scroll on new content — only when already at the bottom,
+        // so someone reading back through history is never yanked down.
         function appendSentence(html, isTranslation = false) {
+            const follow = isNearBottom();
+
             // Remove placeholder on first content
             if (!hasContent) {
                 area.innerHTML = '';
@@ -267,7 +266,9 @@
                 area.removeChild(area.firstChild);
             }
 
-            scrollToBottom();
+            if (follow) {
+                area.scrollTop = area.scrollHeight;
+            }
         }
 
         // Language tab switching
@@ -277,16 +278,13 @@
             e.target.classList.add('active');
             currentLang = e.target.dataset.lang;
             pageTitle.textContent = `Live ${currentLang} Transcription`;
-            // Clear displayed translations for the new language
+            // Start the new language from a clean display: the previous
+            // language's lines are removed, not just the dedupe memory.
             displayedTranslations.clear();
+            area.innerHTML = '<div class="placeholder">Waiting for transcription...</div>';
+            hasContent = false;
+            area.scrollTop = 0;
         });
-
-        // Scroll handling
-        area.addEventListener('scroll', checkBottom);
-
-        // Resume auto-scroll on touch/click at bottom
-        area.addEventListener('touchstart', checkBottom);
-        area.addEventListener('mousedown', checkBottom);
 
         // Reconnect logic
         function scheduleReconnect() {
@@ -309,8 +307,16 @@
                     if (data.type === 'transcription') {
                         statusDot.classList.add('connected');
                         statusText.textContent = 'Connected';
+                        // One language at a time: the raw transcript is
+                        // English, so it only belongs in the English view.
+                        if (currentLang !== 'English') return;
                         appendSentence(escapeHtml(data.text));
                     } else if (data.type === 'translation') {
+                        // The English view already shows the transcript
+                        // itself; the English "translation" event is a
+                        // passthrough copy of the same line and would
+                        // duplicate every bubble (one blue, one white).
+                        if (currentLang === 'English') return;
                         // Only show translations for the currently selected language
                         if (data.lang === currentLang) {
                             // Deduplicate: skip if we've already shown this exact translation

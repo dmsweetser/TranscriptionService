@@ -101,6 +101,7 @@ The service runs as a single-process Flask application behind Gunicorn on Linux/
 | `DEFAULT_AUDIO_DEVICE` | `Default Audio Device` | Audio input device: an index (e.g. `3`, as saved by the admin panel) or a device name |
 | `TRANSLATION_ROUTES` | *(see description)* | JSON map of language -> translation provider: `"google"`, `"assemblyai"`, or `"off"`. Defaults: English `off` (shows the original transcript), all others `google`. Edited from the admin panel's Translation Routing card. |
 | `BIAS_WORDS` | *(empty)* | Comma-separated words to boost transcription accuracy |
+| `MAX_TURN_SILENCE_MS` | `5000` | Streaming only: the longest pause (ms) before AssemblyAI force-finalizes a chunk of speech so translation can start on it. Range 500-60000. Edited from the admin panel's Configuration card. |
 | `SAVE_LOCATION` | `./transcriptions` | Directory for saved transcription files |
 | `SECRET_KEY` | *(generated)* | Flask session secret key |
 | `ALLOWED_ORIGINS` | `http://localhost:5123,http://localhost:5001` | CORS allowed origins |

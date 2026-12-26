@@ -128,5 +128,54 @@ check('switch back clears again', sentences().length === 0);
 send({ type: 'transcription', text: 'Back again' });
 check('English renders after switch back', sentences().length === 1);
 
+console.log('== item 1b: the pane must actually BE the scroller (round 3) ==');
+// Round 2's fake DOM modeled the pane as a working scroller (fixed
+// clientHeight, growing scrollHeight), so the follow logic passed
+// while Daniel's window still didn't scroll: in the real CSS the pane
+// was never a scroller at all. body had only min-height (no definite
+// height), so the flex column grew past the viewport, and the flex
+// item's default min-height:auto stopped it shrinking — the pane grew
+// with its content, overflow-y never engaged, area.scrollHeight ==
+// area.clientHeight forever, and the element that scrolled was the
+// window, which the script never touches. These checks read the real
+// stylesheet, then replay a live stream under the layout it produces.
+const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+const css = styleMatch ? styleMatch[1] : '';
+const bodyRule = (css.match(/(?:^|\s)body\s*{([^}]*)}/) || [])[1] || '';
+const areaRule = (css.match(/\.transcription-area\s*{([^}]*)}/) || [])[1] || '';
+const bodyBounded = /(^|[^-])height\s*:\s*100(d)?vh/.test(bodyRule);
+const paneCanShrink = /min-height\s*:\s*0(\s|;|$)/.test(areaRule);
+const paneScrolls =
+  /overflow-y\s*:\s*auto/.test(areaRule) && bodyBounded && paneCanShrink;
+check('CSS bounds the layout height (body height: 100vh/100dvh)',
+  bodyBounded);
+check('CSS lets the pane shrink so it can scroll (min-height: 0)',
+  paneCanShrink);
+
+// Replay Daniel's scenario: a live stream filling well past the
+// bottom of the visible area, starting from a clean view.
+clickTab('French');
+clickTab('English');
+for (let i = 0; i < 10; i++) {
+  send({ type: 'transcription', text: 'Stream line ' + i });
+}
+// Page geometry: header + tabs occupy the top ~200px of an ~800px
+// viewport; the fake's sentences are 100px each (see scrollHeight).
+const PAGE_TOP = 200, VIEWPORT_H = 800;
+let lastLineOnScreen;
+if (paneScrolls) {
+  // The pane scrolled itself: the newest line is inside its window.
+  lastLineOnScreen =
+    area.scrollTop + area.clientHeight >= area.scrollHeight;
+} else {
+  // Broken layout: the pane grew with its content and the window
+  // never scrolled, so the newest line sits at its natural page
+  // offset — below the fold once the stream runs long.
+  const lastOffset = PAGE_TOP + (sentences().length - 1) * 100;
+  lastLineOnScreen = lastOffset + 100 <= VIEWPORT_H;
+}
+check('newest line is on screen after streaming past the bottom',
+  lastLineOnScreen);
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

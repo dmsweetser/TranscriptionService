@@ -6,6 +6,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# One capture buffer = one streamed frame: 3200 samples of 16-bit mono
+# PCM (200 ms at 16 kHz), the frame size used by AssemblyAI's own
+# realtime examples. Frames leave the capture callback as raw bytes and
+# are handed to consumers untouched — no batching, decoding, resampling
+# or level math happens between the microphone and the socket (round 3,
+# Dec 2026: the old path queued numpy arrays through a pump thread that
+# also ran voice-activity segmentation over every chunk before the
+# bytes were allowed to move).
+FRAMES_PER_BUFFER = 3200
+
 
 def list_input_devices():
     """Return all devices that can actually record, as plain dicts.
@@ -55,7 +65,14 @@ def list_input_devices():
 
 
 class AudioStreamer:
-    """Captures microphone audio as int16 PCM chunks.
+    """Captures microphone audio as raw int16 PCM byte frames.
+
+    Each frame is FRAMES_PER_BUFFER samples converted to bytes once, in
+    the capture callback. The primary queue (get_audio_chunk) feeds the
+    streaming send path; extra consumers (e.g. the segment pipeline
+    behind AssemblyAI translation) subscribe() to their own queue and
+    receive the same frames without ever sitting in — or slowing down —
+    the send path.
 
     device_spec may be:
       * None / "" / "Default Audio Device"  -> system default input
@@ -70,6 +87,8 @@ class AudioStreamer:
     def __init__(self, device_name=None, sample_rate=16000):
         self.sample_rate = sample_rate
         self.queue = queue.Queue(maxsize=0)
+        self._subscribers = []
+        self._subscribers_lock = threading.Lock()
         self.device_index = self._find_device(device_name)
         self.device_label = self._device_label(self.device_index)
         self.stream = None
@@ -187,7 +206,7 @@ class AudioStreamer:
             channels=1,
             samplerate=samplerate,
             dtype="int16",
-            blocksize=max(512, int(samplerate * 0.1)),  # ~100 ms frames
+            blocksize=FRAMES_PER_BUFFER,
             callback=self._callback,
         )
 
@@ -203,13 +222,44 @@ class AudioStreamer:
             logger.warning("Stream status: %s", status)
         if indata.size == 0:
             return
+        # The one and only transform on the send path: samples -> the
+        # raw PCM bytes that go on the wire. The same bytes object is
+        # shared by every consumer; nobody downstream re-processes it.
+        data = np.ascontiguousarray(indata).tobytes()
         try:
-            data = indata.flatten().copy()
             self.queue.put_nowait(data)
         except queue.Full:
             logger.warning("Audio queue full, dropping chunk")
+        with self._subscribers_lock:
+            subscribers = list(self._subscribers)
+        for sub in subscribers:
+            try:
+                sub.put_nowait(data)
+            except queue.Full:
+                # A slow side consumer (segmentation) must never stall
+                # capture or the send path; it just misses a frame.
+                logger.debug("Subscriber queue full, dropping frame")
+
+    # -- side consumers -----------------------------------------------------
+    def subscribe(self, maxsize=600):
+        """Register an additional frame consumer and return its queue.
+
+        Subscribers receive the same raw byte frames as the primary
+        queue, in parallel. Bounded and drop-on-full: side pipelines
+        (segmentation for translation) can lag or drop, never block.
+        """
+        q = queue.Queue(maxsize=maxsize)
+        with self._subscribers_lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._subscribers_lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
 
     def get_audio_chunk(self, timeout=1.0):
+        """Next raw PCM byte frame from the primary queue, or None."""
         try:
             return self.queue.get(timeout=timeout)
         except queue.Empty:

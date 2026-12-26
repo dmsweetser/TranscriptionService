@@ -22,6 +22,17 @@ How it works now (rewritten Dec 2026 after field feedback):
 
 * With no API key the service runs in mock mode (canned phrases), so the
   UI can be exercised without an account.
+
+Round 3 (Dec 2026, field feedback: "it's trying to do way too much to
+process the audio into chunks before it sends it"): the send path is
+now the minimal-frame pattern of AssemblyAI's own realtime examples.
+The capture callback emits raw PCM byte frames (3200 samples each);
+the streaming session consumes them straight off the capture queue —
+one hop — and the SDK's internal write/read threads run send and
+receive concurrently, full-duplex. The voice-activity segmenter no
+longer sits in that path: it runs in its own thread, fed by a
+subscription on the capture stream, and only the translation side
+pipeline ever sees its output.
 """
 
 import os
@@ -91,7 +102,14 @@ class _Segmenter:
         return float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
 
     def feed(self, chunk):
-        """Feed one chunk; returns a list of completed segments (0 or 1)."""
+        """Feed one frame; returns a list of completed segments (0 or 1).
+
+        Accepts the raw PCM byte frames the capture layer produces
+        (converted here, in the segment pipeline's own thread — the
+        send path never pays for this) or an int16 numpy array.
+        """
+        if isinstance(chunk, (bytes, bytearray)):
+            chunk = np.frombuffer(chunk, dtype=np.int16)
         if chunk is None or chunk.size == 0:
             return []
         loud = self._rms(chunk) >= self.threshold
@@ -345,23 +363,30 @@ class TranscriptionService:
             time.sleep(2.5)
 
     # ------------------------------------------------------------------
-    # Shared plumbing: audio pump + segment worker
+    # Shared plumbing: segment pump + segment worker
     # ------------------------------------------------------------------
-    def _run_pipeline(self, audio_streamer, byte_sink, segment_sink):
-        """Pump thread body: fan audio out to the streaming byte sink and
-        to the segmenter. Runs until stop/streamer end; flushes the
-        segmenter at the end."""
-        segmenter = _Segmenter(audio_streamer.sample_rate)
-        while not self._stop_event.is_set() and audio_streamer.is_running:
-            chunk = audio_streamer.get_audio_chunk(timeout=0.25)
-            if chunk is None:
+    def _segment_pump(self, get_frame, source_done, segment_sink,
+                      sample_rate):
+        """Segment thread body: cut frames into utterance segments.
+
+        get_frame(timeout) returns the next raw PCM byte frame (or
+        None); source_done() reports that no more frames will come.
+        This runs in its own thread, fed either by a subscription on
+        the capture stream (streaming mode) or by the primary capture
+        queue (segment fallback mode). It is NEVER in the streaming
+        send path — the round-2 pump ran this segmentation work on the
+        same thread that fed the socket, so every chunk paid RMS math
+        (and an occasional multi-second np.concatenate when a segment
+        closed) before its bytes were allowed to move.
+        """
+        segmenter = _Segmenter(sample_rate)
+        while not self._stop_event.is_set():
+            frame = get_frame(timeout=0.25)
+            if frame is None:
+                if source_done():
+                    break
                 continue
-            if byte_sink is not None:
-                try:
-                    byte_sink.put_nowait(chunk.tobytes())
-                except queue.Full:
-                    pass  # streaming consumer is behind; drop, don't stall
-            for segment in segmenter.feed(chunk):
+            for segment in segmenter.feed(frame):
                 try:
                     segment_sink.put_nowait(segment)
                 except queue.Full:
@@ -435,7 +460,6 @@ class TranscriptionService:
         )
 
         results = queue.Queue()
-        byte_sink = queue.Queue(maxsize=300)
         segment_sink = queue.Queue(maxsize=3)
         failed = threading.Event()
 
@@ -460,9 +484,21 @@ class TranscriptionService:
         client.on(StreamingEvents.Error, on_error)
         client.on(StreamingEvents.Termination, on_termination)
 
-        pump = threading.Thread(
-            target=self._run_pipeline,
-            args=(audio_streamer, byte_sink, segment_sink),
+        # The segment pipeline taps the capture stream through a
+        # subscription: it receives the same frames in parallel, in its
+        # own thread, and can never delay the send path below.
+        seg_frames = audio_streamer.subscribe()
+
+        def seg_get_frame(timeout=0.25):
+            try:
+                return seg_frames.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        seg_pump = threading.Thread(
+            target=self._segment_pump,
+            args=(seg_get_frame, lambda: not audio_streamer.is_running,
+                  segment_sink, audio_streamer.sample_rate),
             daemon=True,
         )
         seg_worker = threading.Thread(
@@ -473,12 +509,17 @@ class TranscriptionService:
         )
 
         def byte_iter():
+            # The whole send path: raw frames straight off the capture
+            # queue, yielded to the SDK as they arrive. No pump thread,
+            # no intermediate queue, no per-frame processing — the
+            # SDK's write thread sends each frame while its read thread
+            # delivers turns back, full-duplex.
             while not self._stop_event.is_set() and not failed.is_set():
-                try:
-                    yield byte_sink.get(timeout=0.5)
-                except queue.Empty:
-                    if not audio_streamer.is_running:
-                        return
+                frame = audio_streamer.get_audio_chunk(timeout=0.5)
+                if frame is not None:
+                    yield frame
+                elif not audio_streamer.is_running:
+                    return
 
         def run_client():
             try:
@@ -496,7 +537,7 @@ class TranscriptionService:
                 failed.set()
 
         stream_thread = threading.Thread(target=run_client, daemon=True)
-        pump.start()
+        seg_pump.start()
         seg_worker.start()
         stream_thread.start()
         logger.info(
@@ -518,6 +559,7 @@ class TranscriptionService:
                     yield text
         finally:
             self._stop_event.set()
+            audio_streamer.unsubscribe(seg_frames)
             try:
                 client.disconnect(terminate=True)
             except Exception:
@@ -532,9 +574,11 @@ class TranscriptionService:
                         on_aai_translation):
         results = queue.Queue()
         segment_sink = queue.Queue(maxsize=3)
-        pump = threading.Thread(
-            target=self._run_pipeline,
-            args=(audio_streamer, None, segment_sink),
+        seg_pump = threading.Thread(
+            target=self._segment_pump,
+            args=(audio_streamer.get_audio_chunk,
+                  lambda: not audio_streamer.is_running,
+                  segment_sink, audio_streamer.sample_rate),
             daemon=True,
         )
         seg_worker = threading.Thread(
@@ -543,7 +587,7 @@ class TranscriptionService:
                   get_aai_targets, on_aai_translation, True),
             daemon=True,
         )
-        pump.start()
+        seg_pump.start()
         seg_worker.start()
 
         last_text = ""

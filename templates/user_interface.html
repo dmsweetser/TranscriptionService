@@ -38,7 +38,14 @@
             font-family: var(--font);
             background: var(--bg);
             color: var(--text);
-            min-height: 100vh;
+            /* Definite height, not just min-height: with min-height
+               alone the column flexbox grows taller than the viewport
+               as sentences accumulate, so the WINDOW becomes the
+               scroller and .transcription-area's overflow never
+               engages — auto-scroll then sets scrollTop on an element
+               that cannot scroll (round-3 root cause). */
+            height: 100vh;
+            height: 100dvh;
             display: flex;
             flex-direction: column;
             line-height: 1.6;
@@ -130,6 +137,10 @@
         /* Transcription area */
         .transcription-area {
             flex: 1;
+            /* Flex items refuse to shrink below their content size by
+               default (min-height: auto); without this the pane grows
+               instead of scrolling and overflow-y never engages. */
+            min-height: 0;
             overflow-y: auto;
             padding: 32px;
             max-width: 900px;

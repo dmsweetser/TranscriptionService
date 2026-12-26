@@ -52,3 +52,43 @@ smoke, round-1 regressions) and `tests/ui_test.js` (13 checks: the real
 page script driven under a fake DOM) — all passing Dec 14, 2026.
 Still unverifiable here, as with round 1: live AssemblyAI behavior and a
 real Windows mic — Daniel's next live run is the end-to-end check.
+
+---
+
+## Round 3 — Dec 26, 2026 (Daniel tested round 2 live)
+
+Two reports:
+
+1. **Still slow to respond.** Daniel read the code: "it's trying to do
+   way too much to process the audio into chunks before it sends it."
+   He supplied AssemblyAI's realtime template as the model. Correct:
+   the send path was capture callback -> numpy queue -> pump thread
+   (which also ran the VAD segmenter over every chunk, concatenating up
+   to 20 s of audio on the send thread, even when no AssemblyAI
+   translation language was enabled and the segments were discarded)
+   -> a second queue -> a polling generator -> the SDK. Fixed by
+   adopting the template's shape: the capture callback emits raw PCM
+   byte frames (3200 samples = 200 ms, the template's frame size) and
+   the streaming session consumes them straight off the capture queue —
+   one hop — while the SDK's write/read threads run send and receive
+   concurrently. The segmenter now runs in its own thread on a
+   subscription feed, serving only the translation side pipeline.
+2. **Auto-scroll still didn't work.** Round 2's fix repaired the
+   follow logic, but the pane was never the scroller: `body` had only
+   `min-height: 100vh` (no definite height), so the flex column grew
+   past the viewport, and the flex item's default `min-height: auto`
+   stopped `.transcription-area` shrinking — the pane grew with its
+   content, `overflow-y: auto` never engaged, and the window was the
+   element scrolling (the script never scrolls the window). Round 2's
+   UI test missed it because its fake DOM hard-coded a working
+   scroller. Fixed in CSS (`height: 100vh/100dvh` on body,
+   `min-height: 0` on the pane); ui_test.js now reads the real
+   stylesheet and replays a live stream under the layout it produces —
+   the new checks fail against the old CSS and pass against the fix.
+
+Tests: `tests/test_round3.py` (19 checks: frame contract, unbatched
+full-duplex streaming against a fake AssemblyAI client, translation
+side pipeline, segment fallback) plus the previous suites — 27 + 19
+Python, 16 UI — all passing Dec 26, 2026. Still Daniel's to verify
+live: real-mic AssemblyAI latency on his Windows machine; the tests
+prove the pipeline shape, not his network round trip.

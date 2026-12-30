@@ -89,6 +89,37 @@ def add_security_headers(response):
 
 
 # ---------------------------------------------------------------------------
+# Admin app — a SEPARATE Flask app, served on its OWN port (ADMIN_PORT,
+# default 5124) by serve.py (production) or the __main__ block (dev), but
+# in the SAME process as the user app above: the admin panel controls the
+# shared pipeline state (service_running, session queues, start/stop), so
+# it cannot be a separate process. The user app deliberately has NO
+# /admin routes at all — the user port answers 404 for them — so the
+# admin port can be firewalled off from end users (block inbound on
+# ADMIN_PORT, or set ADMIN_HOST=127.0.0.1 to bind it to this machine
+# only) while the user port stays open.
+# ---------------------------------------------------------------------------
+admin_app = Flask(__name__)
+admin_app.secret_key = app.secret_key
+
+
+@admin_app.after_request
+def add_security_headers_admin(response):
+    return add_security_headers(response)
+
+
+def get_admin_port():
+    try:
+        return int(os.getenv("ADMIN_PORT", "5124"))
+    except (TypeError, ValueError):
+        return 5124
+
+
+def get_admin_host():
+    return os.getenv("ADMIN_HOST", "0.0.0.0")
+
+
+# ---------------------------------------------------------------------------
 # Global state  (single-process, single-worker only)
 # ---------------------------------------------------------------------------
 audio_streamer = None
@@ -330,6 +361,7 @@ def persist_config(config):
         "DEFAULT_AUDIO_DEVICE": config.get("audio_device", "Default Audio Device"),
         "TRANSCRIPTION_PORT": str(config.get("transcription_port", 5123)),
         "TRANSLATION_PORT": str(config.get("translation_port", 5001)),
+        "ADMIN_PORT": str(config.get("admin_port", 5124)),
         "BIAS_WORDS": ",".join(
             w.strip() for w in config.get("bias_words", []) if w.strip()
         ),
@@ -385,6 +417,7 @@ def persist_config(config):
 # Routes – public
 # ---------------------------------------------------------------------------
 @app.route("/health")
+@admin_app.route("/health")
 def health_check():
     return jsonify(
         {
@@ -401,16 +434,16 @@ def index():
 
 
 # ---------------------------------------------------------------------------
-# Routes – admin
+# Routes – admin (registered ONLY on admin_app, i.e. only on ADMIN_PORT)
 # ---------------------------------------------------------------------------
-@app.route("/admin")
+@admin_app.route("/admin")
 def admin():
     if "authenticated" not in session:
         return render_template("admin_login.html")
     return render_template("admin_interface.html")
 
 
-@app.route("/admin/auth", methods=["POST"])
+@admin_app.route("/admin/auth", methods=["POST"])
 def authenticate():
     password = request.json.get("password", "")
     stored_hash = os.getenv("ADMIN_PASSWORD_HASH", "")
@@ -439,13 +472,13 @@ def authenticate():
     return jsonify({"authenticated": False}), 401
 
 
-@app.route("/admin/logout", methods=["POST"])
+@admin_app.route("/admin/logout", methods=["POST"])
 def logout():
     session.pop("authenticated", None)
     return jsonify({"status": "Logged out"})
 
 
-@app.route("/admin/config", methods=["GET"])
+@admin_app.route("/admin/config", methods=["GET"])
 def admin_config():
     if "authenticated" not in session:
         return jsonify({"error": "Unauthorized"}), 401
@@ -454,6 +487,7 @@ def admin_config():
             "audio_device": os.getenv("DEFAULT_AUDIO_DEVICE", "Default Audio Device"),
             "transcription_port": os.getenv("TRANSCRIPTION_PORT", "5123"),
             "translation_port": os.getenv("TRANSLATION_PORT", "5001"),
+            "admin_port": os.getenv("ADMIN_PORT", "5124"),
             "bias_words": [
                 w.strip()
                 for w in os.getenv("BIAS_WORDS", "").split(",")
@@ -468,7 +502,7 @@ def admin_config():
     )
 
 
-@app.route("/admin/config", methods=["POST"])
+@admin_app.route("/admin/config", methods=["POST"])
 def update_config():
     if "authenticated" not in session:
         return jsonify({"error": "Unauthorized"}), 401
@@ -484,7 +518,7 @@ def update_config():
         return jsonify({"error": "Failed to update configuration"}), 500
 
 
-@app.route("/admin/service", methods=["POST"])
+@admin_app.route("/admin/service", methods=["POST"])
 def control_service():
     if "authenticated" not in session:
         return jsonify({"error": "Unauthorized"}), 401
@@ -502,7 +536,7 @@ def control_service():
     return jsonify({"error": "Invalid action"}), 400
 
 
-@app.route("/admin/connections", methods=["GET"])
+@admin_app.route("/admin/connections", methods=["GET"])
 def get_connections():
     if "authenticated" not in session:
         return jsonify({"error": "Unauthorized"}), 401
@@ -525,7 +559,7 @@ def get_connections():
     )
 
 
-@app.route("/admin/audio_devices", methods=["GET"])
+@admin_app.route("/admin/audio_devices", methods=["GET"])
 def admin_audio_devices():
     if "authenticated" not in session:
         return jsonify({"error": "Unauthorized"}), 401
@@ -647,5 +681,28 @@ if __name__ == "__main__":
         logger.warning(
             "Running in mock mode. Real functionality requires API keys."
         )
+
+    # Dev mode keeps the production split: the admin panel is served on
+    # ADMIN_PORT by a Werkzeug server in a thread, never on the user port.
+    def _run_admin_dev():
+        from werkzeug.serving import make_server
+
+        try:
+            srv = make_server(
+                get_admin_host(), get_admin_port(), admin_app, threaded=True
+            )
+        except OSError as e:
+            logger.error(
+                "Admin panel could not bind %s:%d (%s); "
+                "continuing without it in this run.",
+                get_admin_host(), get_admin_port(), e,
+            )
+            return
+        logger.info(
+            "Admin panel: http://%s:%d/admin", get_admin_host(), get_admin_port()
+        )
+        srv.serve_forever()
+
+    threading.Thread(target=_run_admin_dev, daemon=True).start()
 
     app.run(debug=args.mock, host="0.0.0.0", port=args.port)

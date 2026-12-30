@@ -42,6 +42,7 @@
    ADMIN_PASSWORD=your_strong_password_here
    TRANSCRIPTION_PORT=5123
    TRANSLATION_PORT=5001
+   ADMIN_PORT=5124
    DEFAULT_AUDIO_DEVICE=Your Audio Device Name
    BIAS_WORDS=transcription,translation,production
    SAVE_LOCATION=C:\transcriptions
@@ -62,10 +63,12 @@
    ```
 
 ## Step 4: Firewall Configuration
+The user interface and the admin panel are on separate ports, so they can be firewalled separately:
 1. Open Windows Defender Firewall with Advanced Security.
-2. Create an Inbound Rule for TCP ports `5123` and `5001`.
+2. Create an Inbound Rule for TCP port `5123` (the user interface).
 3. Allow the connection for Domain, Private, and Public profiles.
-4. Name the rule `TranscriptionService-Ports`.
+4. Name the rule `TranscriptionService-User`.
+5. Do NOT create an allow rule for TCP port `5124` (the admin panel) — that keeps it reachable only from this machine. If admins need it from specific machines, create a separate rule for `5124` scoped to those remote IP addresses only. (Alternatively, set `ADMIN_HOST=127.0.0.1` in `.env` to bind the admin panel to this machine only.)
 
 ## Step 5: Production Service Deployment
 Option A: Manual Start (Development/Testing)
@@ -83,12 +86,13 @@ Option B: Windows Service (Production Recommended)
    nssm install TranscriptionService
    ```
 3. In the NSSM GUI:
-   - **Path**: `C:\path\to\TranscriptionService\venv\Scripts\gunicorn.exe`
-   - **Arguments**: `-c gunicorn.conf.py app:app`
+   - **Path**: `C:\path\to\TranscriptionService\venv\Scripts\python.exe`
+   - **Arguments**: `serve.py`
    - **Startup directory**: `C:\path\to\TranscriptionService`
    - **Standard output**: `C:\path\to\TranscriptionService\logs\stdout.log`
    - **Standard error**: `C:\path\to\TranscriptionService\logs\stderr.log`
-   - **App parameters**: `--workers 4 --timeout 120 --bind 0.0.0.0:5123`
+
+   (`serve.py` runs both servers — user interface and admin panel — in the one process this app requires. Do not substitute gunicorn: it is Unix-only, and serving `app:app` alone would run with no admin panel.)
 4. Start the service:
    ```powershell
    nssm start TranscriptionService
@@ -99,9 +103,9 @@ Option B: Windows Service (Production Recommended)
    ```powershell
    curl http://localhost:5123/health
    ```
-2. Access admin panel:
+2. Access admin panel (on its own port, from this machine):
    ```
-   http://localhost:5123/admin
+   http://localhost:5124/admin
    ```
 3. Verify transcription stream:
    ```powershell

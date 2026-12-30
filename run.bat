@@ -3,8 +3,9 @@ REM === TranscriptionService – Windows Run Script ===
 REM Usage: run.bat
 REM
 REM Windows runs under Waitress, not Gunicorn: Gunicorn is Unix-only and
-REM fails on Windows with "No module named 'fcntl'". Waitress is a
-REM single-process production server, which this app requires.
+REM fails on Windows with "No module named 'fcntl'". serve.py runs both
+REM Waitress servers (user port + separate admin port) in one process,
+REM which this app requires for its shared pipeline state.
 
 setlocal enabledelayedexpansion
 set "SCRIPT_DIR=%~dp0"
@@ -29,12 +30,10 @@ if not exist requirements.txt (
 REM Make sure dependencies are installed (safe to re-run)
 pip install -r requirements.txt --quiet
 
-REM Port: TRANSCRIPTION_PORT from .env if set, else 5123
-set "PORT=5123"
-if exist .env (
-    for /f "usebackq tokens=1,* delims==" %%A in (`findstr /b "TRANSCRIPTION_PORT=" .env`) do set "PORT=%%B"
-)
+REM Ports come from .env: TRANSCRIPTION_PORT (user interface, default 5123)
+REM and ADMIN_PORT (admin panel, default 5124). serve.py reads them itself.
+REM Firewall ADMIN_PORT off from end users; leave the user port open.
 
-echo Starting TranscriptionService on port %PORT% (Waitress). Press Ctrl-C to stop.
-waitress-serve --listen=0.0.0.0:%PORT% --threads=16 app:app
+echo Starting TranscriptionService (user + admin ports from .env). Press Ctrl-C to stop.
+python serve.py
 pause

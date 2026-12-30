@@ -30,6 +30,7 @@ ASSEMBLYAI_API_KEY=your_assembly_ai_key_here
 ADMIN_PASSWORD=your_strong_password_here
 TRANSCRIPTION_PORT=5123
 TRANSLATION_PORT=5001
+ADMIN_PORT=5124
 DEFAULT_AUDIO_DEVICE=Default Audio Device
 BIAS_WORDS=transcription,translation
 SAVE_LOCATION=./transcriptions
@@ -50,18 +51,21 @@ python setup_admin.py
 run.bat
 ```
 
-The service starts on port 5123 by default.
+The service starts two servers in one process: the user interface on port 5123 and the admin panel on its own port, 5124, by default.
 
 ## Accessing the Service
 
 | Interface | URL | Description |
 |-----------|-----|-------------|
 | User (transcription) | `http://localhost:5123/` | Live transcription display |
-| Admin panel | `http://localhost:5123/admin` | Service control & configuration |
+| Admin panel | `http://localhost:5124/admin` | Service control & configuration |
 | Health check | `http://localhost:5123/health` | JSON status endpoint |
 
 ### Remote Access
 To access from other devices on your network, find your machine's IP address and navigate to `http://<IP>:5123/`. Users can scan the QR code on the user interface page to open the stream on their mobile device.
+
+### Firewalling the admin panel
+The admin panel is served **only** on `ADMIN_PORT` — the user port has no admin pages at all (it answers 404 for them). To keep end users out of the admin panel, allow inbound traffic on the user port (5123) but block inbound traffic on the admin port (5124) in your firewall, or set `ADMIN_HOST=127.0.0.1` in `.env` to bind the admin panel to this machine only. The admin panel still runs in the same process, so service start/stop and configuration work exactly as before.
 
 ## Features
 
@@ -87,7 +91,7 @@ Audio Input → AudioStreamer → TranscriptionService → TranslationService
                               Web Browsers (users)
 ```
 
-The service runs as a single-process Flask application behind Gunicorn on Linux/macOS (1 worker) or Waitress on Windows. Multi-worker mode is not supported because the audio streamer maintains global state. Gunicorn cannot run on Windows (it depends on the Unix-only `fcntl` module), which is why Windows uses Waitress instead.
+The service runs as a single process with two Flask apps — one for the user interface, one for the admin panel — served by `serve.py` under Waitress on every platform, one server per port. Multi-worker mode is not supported because the audio streamer maintains global state, and the admin panel must share that state, which is why both apps live in the same process on different ports rather than in separate processes. (Gunicorn can still serve the user app alone via `gunicorn.conf.py`, but that runs with no admin panel.)
 
 ## Configuration Reference
 
@@ -98,6 +102,8 @@ The service runs as a single-process Flask application behind Gunicorn on Linux/
 | `ADMIN_PASSWORD_HASH` | *(empty)* | bcrypt hash of admin password |
 | `TRANSCRIPTION_PORT` | `5123` | Port for transcription/translation streams |
 | `TRANSLATION_PORT` | `5001` | Reserved for future use |
+| `ADMIN_PORT` | `5124` | Port the admin panel is served on — and the only port it is served on, so it can be firewalled off from end users. Edited from the admin panel's Configuration card (takes effect on restart). |
+| `ADMIN_HOST` | `0.0.0.0` | Interface the admin panel binds to. Set to `127.0.0.1` to make the admin panel reachable only from this machine. |
 | `DEFAULT_AUDIO_DEVICE` | `Default Audio Device` | Audio input device: an index (e.g. `3`, as saved by the admin panel) or a device name |
 | `TRANSLATION_ROUTES` | *(see description)* | JSON map of language -> translation provider: `"google"`, `"assemblyai"`, or `"off"`. Defaults: English `off` (shows the original transcript), all others `google`. Edited from the admin panel's Translation Routing card. |
 | `BIAS_WORDS` | *(empty)* | Comma-separated words to boost transcription accuracy |
@@ -109,7 +115,7 @@ The service runs as a single-process Flask application behind Gunicorn on Linux/
 
 ## Admin Panel
 
-The admin panel (`/admin`) provides:
+The admin panel (on its own port: `http://localhost:5124/admin` by default) provides:
 
 1. **Service Control** — Start/stop the transcription pipeline
 2. **Audio Device Selection** — Choose from a list of detected audio input devices (saved by index; takes effect on the next service start)

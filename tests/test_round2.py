@@ -81,6 +81,12 @@ check("GET / 200", r.status_code == 200)
 check("user UI has isNearBottom follow logic", "isNearBottom" in body)
 check("user UI has English passthrough guard", "passthrough copy" in body)
 r = client.get("/admin/config")
+check("user app has no /admin/config (404 — admin lives on its own port)",
+      r.status_code == 404)
+
+# Admin routes live on the separate admin app (served on ADMIN_PORT).
+client = app_module.admin_app.test_client()
+r = client.get("/admin/config")
 check("GET /admin/config unauthenticated -> 401", r.status_code == 401)
 
 with client.session_transaction() as sess:
@@ -101,7 +107,11 @@ base = {
 }
 r = client.post("/admin/config", json={**base, "max_turn_silence_ms": "8000"})
 check("POST config 200", r.status_code == 200)
-env_text = open(".env").read()
+# persist_config writes the .env beside app.py (repo root), not the cwd
+env_path = os.path.join(
+    os.path.dirname(os.path.abspath(app_module.__file__)), ".env"
+)
+env_text = open(env_path).read()
 check(".env persisted MAX_TURN_SILENCE_MS=8000",
       "MAX_TURN_SILENCE_MS=8000" in env_text)
 r = client.get("/admin/config")
@@ -112,7 +122,7 @@ check("service reconfigured to 8000",
 r = client.post("/admin/config", json={**base, "max_turn_silence_ms": "999999"})
 check("POST clamp 200", r.status_code == 200)
 check(".env clamped to 60000",
-      "MAX_TURN_SILENCE_MS=60000" in open(".env").read())
+      "MAX_TURN_SILENCE_MS=60000" in open(env_path).read())
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
